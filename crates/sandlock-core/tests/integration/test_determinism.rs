@@ -649,3 +649,56 @@ async fn test_time_start_without_aslr_reaches_every_exec() {
         .collect();
     assert_eq!(years, ["2000", "2000", "2000"]);
 }
+
+/// A parallel build starts its jobs in whatever order the last ones finish,
+/// so a job's random bytes must not depend on when it ran.
+#[tokio::test]
+async fn test_random_seed_ignores_job_order() {
+    let probes = [
+        "sh -c \"echo $i \\$(od -A n -N 8 -t x1 /dev/urandom)\"",
+        "python3 -c \"import os; print($i, os.urandom(8).hex())\"",
+    ];
+    for probe in probes {
+        let script = format!("for i in $ORDER; do {probe}; done");
+        let forward = seeded_jobs(&script, "1 2 3").await;
+        let backward = seeded_jobs(&script, "3 2 1").await;
+        assert_eq!(forward.len(), 3, "{forward:?}");
+        assert_eq!(forward, backward);
+    }
+}
+
+/// A script that runs one command twice expects two answers.
+#[tokio::test]
+async fn test_random_seed_repeated_command_differs() {
+    let probe = "od -A n -N 8 -t x1 /dev/urandom";
+    let out = seeded_jobs(&format!("{probe}; {probe}"), "").await;
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_ne!(out[0], out[1]);
+}
+
+/// The output lines of `script`, sorted. `order` goes through the environment
+/// because argv is what names a random stream.
+async fn seeded_jobs(script: &str, order: &str) -> Vec<String> {
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read("/dev")
+        .random_seed(42)
+        .env_var("ORDER", order)
+        .build()
+        .unwrap();
+    let result = policy.run(&["sh", "-c", script]).await.unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+    let mut lines: Vec<String> = result
+        .stdout_str()
+        .unwrap_or("")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
